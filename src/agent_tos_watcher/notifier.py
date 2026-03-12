@@ -78,9 +78,7 @@ def _to_slack_blocks(payload: WebhookPayload) -> dict[str, object]:
             f"*Detected:* {payload.detected_at}",
         ]
         if payload.old_hash and payload.new_hash:
-            body_lines.append(
-                f"*Hash:* `{payload.old_hash[:12]}…` → `{payload.new_hash[:12]}…`"
-            )
+            body_lines.append(f"*Hash:* `{payload.old_hash[:12]}…` → `{payload.new_hash[:12]}…`")
         if payload.diff:
             # Truncate diff for Slack (3000 char block limit)
             diff_preview = payload.diff[:1000]
@@ -99,9 +97,7 @@ def _to_slack_blocks(payload: WebhookPayload) -> dict[str, object]:
             body_lines.append(f"*Errors ({payload.error_count}):*\n{error_list}")
         if not payload.changed_count and not payload.error_count:
             body_lines.append("All URLs unchanged.")
-        fallback = (
-            f"⚠️ {payload.changed_count} changed, {payload.error_count} errors"
-        )
+        fallback = f"⚠️ {payload.changed_count} changed, {payload.error_count} errors"
 
     return {
         "text": fallback,
