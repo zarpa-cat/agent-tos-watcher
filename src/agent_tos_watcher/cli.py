@@ -22,6 +22,7 @@ from .checker import (
     list_all,
     remove_url,
 )
+from .daemon import DaemonConfig, DaemonStats, RunRecord, run_daemon
 from .db import ChangeRecord, WatchEntry
 from .notifier import NotifyError, notify_change, notify_check_all
 
@@ -300,6 +301,122 @@ def history(
         if show_diff and r.diff_text:
             _print_diff(r.diff_text)
             console.print()
+
+
+@app.command()
+def daemon(
+    interval: Annotated[
+        float,
+        typer.Option("--interval", "-i", help="Seconds between polling cycles (default: 3600)"),
+    ] = 3600.0,
+    db: Annotated[Path | None, typer.Option("--db", help="Path to state DB")] = None,
+    notify: Annotated[
+        str | None,
+        typer.Option(
+            "--notify",
+            envvar=_NOTIFY_ENV,
+            help="Webhook URL to POST to on change (env: TOS_WATCHER_NOTIFY_URL)",
+        ),
+    ] = None,
+    notify_slack: Annotated[
+        bool, typer.Option("--notify-slack", help="Format webhook payload as Slack Block Kit")
+    ] = False,
+    notify_always: Annotated[
+        bool,
+        typer.Option(
+            "--notify-always",
+            help="Fire webhook every cycle, not just on change",
+        ),
+    ] = False,
+    max_runs: Annotated[
+        int,
+        typer.Option(
+            "--max-runs",
+            help="Stop after N polling cycles (0 = run forever, default: 0)",
+        ),
+    ] = 0,
+    json_log: Annotated[
+        bool,
+        typer.Option("--json", help="Log each cycle result as a JSON line (agent-friendly)"),
+    ] = False,
+) -> None:
+    """Run continuous polling daemon. Checks all watched URLs every --interval seconds.
+
+    Press Ctrl-C or send SIGTERM to stop cleanly.
+    Exit code 0 on clean stop; 1 if any errors occurred across all runs.
+    """
+    import json as _json_mod
+
+    if not json_log:
+        console.print(
+            f"[bold]tos-watcher daemon[/] — interval [cyan]{interval}s[/]"
+            + (f", notify: {notify}" if notify else "")
+            + (f", max-runs: {max_runs}" if max_runs > 0 else "")
+        )
+        console.print("[dim]Press Ctrl-C to stop.[/]")
+
+    def _on_run(record: RunRecord) -> None:
+        r = record.result
+        ts = record.started_at.strftime("%Y-%m-%d %H:%M:%S UTC")
+        changed_count = len(r.changed)
+        error_count = len(r.errors)
+
+        if json_log:
+            line = {
+                "run": record.run_number,
+                "started_at": record.started_at.isoformat(),
+                "finished_at": record.finished_at.isoformat(),
+                "total": r.total,
+                "changed": changed_count,
+                "errors": error_count,
+                "unchanged": r.unchanged,
+                "urls_changed": [x.url for x in r.changed],
+                "urls_errored": [x.url for x in r.errors],
+                "notify_error": record.notify_error,
+            }
+            console.print(_json_mod.dumps(line))
+        else:
+            if changed_count == 0 and error_count == 0:
+                console.print(
+                    f"[dim][run {record.run_number}] {ts} — {r.total} checked, no changes[/]"
+                )
+            else:
+                msg = f"[run {record.run_number}] {ts} — "
+                if changed_count:
+                    msg += f"[yellow]{changed_count} changed[/] "
+                if error_count:
+                    msg += f"[red]{error_count} errors[/] "
+                msg += f"({r.unchanged} unchanged)"
+                console.print(msg)
+                for x in r.changed:
+                    console.print(f"  [yellow]⚠ CHANGED:[/] {x.url}")
+                for x in r.errors:
+                    err_console.print(f"  [red]✗ ERROR:[/] {x.url} — {x.error}")
+            if record.notify_error:
+                err_console.print(f"  [yellow]Notify failed:[/] {record.notify_error}")
+
+    def _on_stop(stats: DaemonStats) -> None:
+        if not json_log:
+            console.print(
+                f"\n[bold]Daemon stopped.[/] "
+                f"{stats.total_runs} runs, "
+                f"{stats.total_changed} changes detected, "
+                f"{stats.total_errors} errors."
+            )
+
+    cfg = DaemonConfig(
+        interval=interval,
+        db_path=db,
+        notify_url=notify,
+        notify_slack=notify_slack,
+        notify_always=notify_always,
+        max_runs=max_runs,
+    )
+
+    stats = run_daemon(cfg, on_run=_on_run, on_stop=_on_stop)
+
+    if stats.total_errors > 0:
+        raise typer.Exit(1)
 
 
 @app.command(name="remove")
