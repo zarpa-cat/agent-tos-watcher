@@ -13,6 +13,7 @@ from rich.console import Console
 from rich.table import Table
 
 from .checker import (
+    CheckAllResult,
     CheckResult,
     add_watch,
     check_all,
@@ -22,6 +23,10 @@ from .checker import (
     remove_url,
 )
 from .db import ChangeRecord, WatchEntry
+from .notifier import NotifyError, notify_change, notify_check_all
+
+# Env var for default notify URL (avoids passing --notify every time)
+_NOTIFY_ENV = "TOS_WATCHER_NOTIFY_URL"
 
 app = typer.Typer(
     name="tos-watcher",
@@ -70,9 +75,24 @@ def check(
     output_json: Annotated[
         bool, typer.Option("--json", help="Output result as JSON (agent-friendly)")
     ] = False,
+    notify: Annotated[
+        str | None,
+        typer.Option(
+            "--notify",
+            envvar=_NOTIFY_ENV,
+            help="Webhook URL to POST to when a change is detected (env: TOS_WATCHER_NOTIFY_URL)",
+        ),
+    ] = None,
+    notify_slack: Annotated[
+        bool, typer.Option("--notify-slack", help="Format webhook payload as Slack Block Kit")
+    ] = False,
 ) -> None:
     """Check a single URL for changes right now."""
     result = check_url(url, db_path=db)
+
+    # Fire webhook if change detected
+    if result.changed and notify:
+        _fire_notify(notify, result=result, slack=notify_slack)
 
     if output_json:
         _print_result_json(result)
@@ -112,9 +132,36 @@ def check_all_cmd(
     show_diff: Annotated[
         bool, typer.Option("--diff/--no-diff", help="Print diffs for changed URLs")
     ] = False,
+    notify: Annotated[
+        str | None,
+        typer.Option(
+            "--notify",
+            envvar=_NOTIFY_ENV,
+            help="Webhook URL to POST to when changes are detected (env: TOS_WATCHER_NOTIFY_URL)",
+        ),
+    ] = None,
+    notify_slack: Annotated[
+        bool, typer.Option("--notify-slack", help="Format webhook payload as Slack Block Kit")
+    ] = False,
+    notify_always: Annotated[
+        bool,
+        typer.Option(
+            "--notify-always",
+            help="Fire webhook even when nothing changed (default: only on change/error)",
+        ),
+    ] = False,
 ) -> None:
     """Check all watched URLs. Exits 2 if any changed, 1 if any errors."""
     summary = check_all(db_path=db)
+
+    # Fire webhook if any changes or errors
+    if notify:
+        _fire_notify_all(
+            notify,
+            summary=summary,
+            slack=notify_slack,
+            only_on_change=not notify_always,
+        )
 
     if output_json:
         data = {
@@ -337,6 +384,31 @@ def _change_to_dict(r: ChangeRecord) -> dict[str, object]:
 
 def _print_result_json(r: CheckResult) -> None:
     console.print_json(_json.dumps(_result_to_dict(r)))
+
+
+def _fire_notify(webhook_url: str, result: CheckResult, *, slack: bool = False) -> None:
+    """Fire a webhook for a single changed result. Prints warning on failure (non-fatal)."""
+    try:
+        notify_change(webhook_url, result, slack=slack)
+        console.print(f"[dim]↗  Notified: {webhook_url}[/]")
+    except NotifyError as exc:
+        err_console.print(f"[yellow]Notify failed:[/] {exc}")
+
+
+def _fire_notify_all(
+    webhook_url: str,
+    summary: CheckAllResult,
+    *,
+    slack: bool = False,
+    only_on_change: bool = True,
+) -> None:
+    """Fire a webhook for a check-all summary. Prints warning on failure (non-fatal)."""
+    try:
+        notify_check_all(webhook_url, summary, slack=slack, only_on_change=only_on_change)
+        if summary.changed or summary.errors or not only_on_change:
+            console.print(f"[dim]↗  Notified: {webhook_url}[/]")
+    except NotifyError as exc:
+        err_console.print(f"[yellow]Notify failed:[/] {exc}")
 
 
 if __name__ == "__main__":
