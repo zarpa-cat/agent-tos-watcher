@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json as _json
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated
 
@@ -11,13 +13,15 @@ from rich.console import Console
 from rich.table import Table
 
 from .checker import (
+    CheckResult,
     add_watch,
+    check_all,
     check_url,
     get_change_history,
     list_all,
     remove_url,
 )
-from .db import WatchEntry
+from .db import ChangeRecord, WatchEntry
 
 app = typer.Typer(
     name="tos-watcher",
@@ -27,12 +31,6 @@ app = typer.Typer(
 )
 console = Console()
 err_console = Console(stderr=True)
-
-
-def _db_option() -> typer.Option:
-    return typer.Option(
-        None, "--db", help="Path to SQLite state DB (default: ~/.tos-watcher/db.sqlite)"
-    )
 
 
 @app.command()
@@ -53,7 +51,8 @@ def watch(
             raise typer.Exit(1)
         if result.first_seen:
             console.print(
-                f"[green]✓[/] Watching [bold]{url}[/] — baseline captured (hash: {result.new_hash[:12]}…)"
+                f"[green]✓[/] Watching [bold]{url}[/] — baseline captured "
+                f"(hash: {result.new_hash[:12]}…)"
             )
         else:
             console.print(f"[green]✓[/] Already watching [bold]{url}[/] — no change")
@@ -68,9 +67,20 @@ def check(
     show_diff: Annotated[
         bool, typer.Option("--diff/--no-diff", help="Print diff if changed")
     ] = True,
+    output_json: Annotated[
+        bool, typer.Option("--json", help="Output result as JSON (agent-friendly)")
+    ] = False,
 ) -> None:
     """Check a single URL for changes right now."""
     result = check_url(url, db_path=db)
+
+    if output_json:
+        _print_result_json(result)
+        if result.error:
+            raise typer.Exit(1)
+        if result.changed:
+            raise typer.Exit(2)
+        return
 
     if result.error:
         err_console.print(f"[red]Error:[/] {result.error}")
@@ -82,7 +92,8 @@ def check(
     elif result.changed:
         console.print(f"[yellow]⚠  CHANGED:[/] [bold]{url}[/]")
         console.print(
-            f"  Old: {result.old_hash[:12] if result.old_hash else 'none'}…  →  New: {result.new_hash[:12]}…"
+            f"  Old: {result.old_hash[:12] if result.old_hash else 'none'}…"
+            f"  →  New: {result.new_hash[:12]}…"
         )
         if show_diff and result.diff:
             console.print("\n[dim]--- diff ---[/dim]")
@@ -92,12 +103,80 @@ def check(
         console.print(f"[green]✓ No change:[/] [bold]{url}[/]  ({result.new_hash[:12]}…)")
 
 
+@app.command(name="check-all")
+def check_all_cmd(
+    db: Annotated[Path | None, typer.Option("--db", help="Path to state DB")] = None,
+    output_json: Annotated[
+        bool, typer.Option("--json", help="Output results as JSON (agent-friendly)")
+    ] = False,
+    show_diff: Annotated[
+        bool, typer.Option("--diff/--no-diff", help="Print diffs for changed URLs")
+    ] = False,
+) -> None:
+    """Check all watched URLs. Exits 2 if any changed, 1 if any errors."""
+    summary = check_all(db_path=db)
+
+    if output_json:
+        data = {
+            "total": summary.total,
+            "unchanged": summary.unchanged,
+            "changed": [_result_to_dict(r) for r in summary.changed],
+            "errors": [_result_to_dict(r) for r in summary.errors],
+        }
+        console.print_json(_json.dumps(data))
+        if summary.errors:
+            raise typer.Exit(1)
+        if summary.changed:
+            raise typer.Exit(2)
+        return
+
+    if summary.total == 0:
+        console.print(
+            "[dim]No URLs being watched. Use [bold]tos-watcher watch <url>[/] to add one.[/]"
+        )
+        return
+
+    # Print summary line
+    changed_count = len(summary.changed)
+    error_count = len(summary.errors)
+    if changed_count == 0 and error_count == 0:
+        console.print(f"[green]✓[/] All {summary.total} URL(s) checked — no changes")
+    else:
+        console.print(
+            f"Checked {summary.total} URL(s): "
+            f"[yellow]{changed_count} changed[/], "
+            f"[red]{error_count} errors[/], "
+            f"{summary.unchanged} unchanged"
+        )
+
+    for r in summary.errors:
+        err_console.print(f"  [red]✗ Error:[/] {r.url} — {r.error}")
+
+    for r in summary.changed:
+        console.print(f"  [yellow]⚠  Changed:[/] {r.url}")
+        if show_diff and r.diff:
+            _print_diff(r.diff)
+
+    if summary.errors:
+        raise typer.Exit(1)
+    if summary.changed:
+        raise typer.Exit(2)
+
+
 @app.command()
 def status(
     db: Annotated[Path | None, typer.Option("--db", help="Path to state DB")] = None,
+    output_json: Annotated[
+        bool, typer.Option("--json", help="Output as JSON (agent-friendly)")
+    ] = False,
 ) -> None:
     """Show all watched URLs and their current state."""
     entries: list[WatchEntry] = list_all(db_path=db)  # type: ignore[assignment]
+
+    if output_json:
+        data = [_entry_to_dict(e) for e in entries]
+        console.print_json(_json.dumps(data))
+        return
 
     if not entries:
         console.print(
@@ -134,24 +213,45 @@ def history(
     limit: Annotated[int, typer.Option("--limit", "-n", help="Number of changes to show")] = 10,
     db: Annotated[Path | None, typer.Option("--db", help="Path to state DB")] = None,
     show_diff: Annotated[bool, typer.Option("--diff/--no-diff", help="Show diffs inline")] = False,
+    since: Annotated[
+        str | None,
+        typer.Option(
+            "--since",
+            help="Only show changes after this date (ISO 8601, e.g. 2026-01-01 or 2026-03-01T09:00Z)",
+        ),
+    ] = None,
+    output_json: Annotated[
+        bool, typer.Option("--json", help="Output as JSON (agent-friendly)")
+    ] = False,
 ) -> None:
     """Show change history for a URL."""
-    records = get_change_history(url, db_path=db, limit=limit)
+    records: list[ChangeRecord] = get_change_history(url, db_path=db, limit=limit)  # type: ignore[assignment]
+
+    # Apply --since filter
+    if since is not None:
+        try:
+            since_dt = _parse_since(since)
+            records = [r for r in records if r.detected_at >= since_dt]
+        except ValueError as exc:
+            err_console.print(f"[red]Invalid --since value:[/] {exc}")
+            raise typer.Exit(1) from exc
+
+    if output_json:
+        data = [_change_to_dict(r) for r in records]
+        console.print_json(_json.dumps(data))
+        return
 
     if not records:
         console.print(f"[dim]No changes recorded for {url}[/]")
         return
 
-    from .db import ChangeRecord
-
     for r in records:
-        rec: ChangeRecord = r  # type: ignore[assignment]
         console.print(
-            f"[yellow]{rec.detected_at.strftime('%Y-%m-%d %H:%M UTC')}[/]  "
-            f"{rec.old_hash[:12]}… → {rec.new_hash[:12]}…"
+            f"[yellow]{r.detected_at.strftime('%Y-%m-%d %H:%M UTC')}[/]  "
+            f"{r.old_hash[:12]}… → {r.new_hash[:12]}…"
         )
-        if show_diff and rec.diff_text:
-            _print_diff(rec.diff_text)
+        if show_diff and r.diff_text:
+            _print_diff(r.diff_text)
             console.print()
 
 
@@ -169,6 +269,9 @@ def remove(
         raise typer.Exit(1)
 
 
+# ── helpers ──────────────────────────────────────────────────────────────────
+
+
 def _print_diff(diff_text: str) -> None:
     """Print a diff with color coding."""
     for line in diff_text.splitlines():
@@ -182,6 +285,58 @@ def _print_diff(diff_text: str) -> None:
             console.print(f"[cyan]{line}[/]")
         else:
             console.print(f"[dim]{line}[/]")
+
+
+def _parse_since(value: str) -> datetime:
+    """Parse an ISO 8601 date/datetime string into a timezone-aware datetime."""
+    # Try full datetime first, then date-only
+    for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
+        try:
+            dt = datetime.strptime(value, fmt)
+            return dt.replace(tzinfo=UTC)
+        except ValueError:
+            continue
+    # Let fromisoformat handle the rest (Python 3.11+)
+    dt = datetime.fromisoformat(value)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt
+
+
+def _result_to_dict(r: CheckResult) -> dict[str, object]:
+    return {
+        "url": r.url,
+        "changed": r.changed,
+        "first_seen": r.first_seen,
+        "new_hash": r.new_hash,
+        "old_hash": r.old_hash,
+        "error": r.error,
+        "has_diff": r.diff is not None,
+    }
+
+
+def _entry_to_dict(e: WatchEntry) -> dict[str, object]:
+    return {
+        "url": e.url,
+        "last_hash": e.last_hash,
+        "last_checked": e.last_checked.isoformat() if e.last_checked else None,
+        "last_changed": e.last_changed.isoformat() if e.last_changed else None,
+        "change_count": e.change_count,
+    }
+
+
+def _change_to_dict(r: ChangeRecord) -> dict[str, object]:
+    return {
+        "url": r.url,
+        "detected_at": r.detected_at.isoformat(),
+        "old_hash": r.old_hash,
+        "new_hash": r.new_hash,
+        "diff_text": r.diff_text,
+    }
+
+
+def _print_result_json(r: CheckResult) -> None:
+    console.print_json(_json.dumps(_result_to_dict(r)))
 
 
 if __name__ == "__main__":

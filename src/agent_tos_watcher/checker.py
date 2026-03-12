@@ -123,6 +123,39 @@ def check_url(
         )
 
 
+@dataclass
+class CheckAllResult:
+    total: int
+    changed: list[CheckResult]
+    errors: list[CheckResult]
+    unchanged: int
+
+
+def check_all(db_path: Path | None = None, timeout: float = 30.0) -> CheckAllResult:
+    """Check every watched URL. Returns summary of changed/error/unchanged."""
+    from .db import list_watches
+
+    path = get_db_path(db_path)
+    with connect(path) as conn:
+        entries = list_watches(conn)
+
+    urls = [e.url for e in entries]
+    results: list[CheckResult] = []
+    for url in urls:
+        results.append(check_url(url, db_path=db_path, timeout=timeout))
+
+    changed = [r for r in results if r.changed]
+    errors = [r for r in results if r.error is not None]
+    unchanged = len(results) - len(changed) - len(errors)
+
+    return CheckAllResult(
+        total=len(results),
+        changed=changed,
+        errors=errors,
+        unchanged=unchanged,
+    )
+
+
 def add_watch(url: str, db_path: Path | None = None) -> None:
     """Register a URL to be watched (without fetching yet)."""
     path = get_db_path(db_path)
